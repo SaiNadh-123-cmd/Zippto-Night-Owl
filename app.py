@@ -1,5 +1,7 @@
 ﻿from __future__ import annotations
 
+import gc
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -9,12 +11,12 @@ import streamlit as st
 from data_pipeline import (
     HOUR_BAND_ORDER,
     LAUNCH_DATE,
-    apply_filters,
-    compute_cm_metrics,
-    compute_night_store_cost,
+    apply_agg_filters,
+    compute_agg_cm_metrics,
+    compute_agg_night_store_cost,
     format_count,
     format_inr,
-    load_all_data,
+    load_agg_data,
 )
 
 # ---------------------------------------------------------------------------
@@ -22,7 +24,7 @@ from data_pipeline import (
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="Zippto Night Owl | Executive Analytics",
-    page_icon="ðŸ¦‰",
+    page_icon="🦉",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -46,14 +48,12 @@ html, body, [class*="css"] {
     color: #E2E8F0;
 }
 
-/* Sidebar styling */
 section[data-testid="stSidebar"] {
     background: rgba(15, 20, 34, 0.92);
     backdrop-filter: blur(14px);
     border-right: 1px solid rgba(51, 65, 85, 0.65);
 }
 
-/* Header banner */
 .hero-header {
     display: flex;
     align-items: center;
@@ -90,7 +90,6 @@ section[data-testid="stSidebar"] {
     border-radius: 999px;
 }
 
-/* Glassmorphic KPI Cards */
 .kpi-card {
     background: rgba(20, 24, 39, 0.78);
     backdrop-filter: blur(12px);
@@ -129,7 +128,6 @@ section[data-testid="stSidebar"] {
     margin-top: 0.25rem;
 }
 
-/* CFO Callout Box */
 .cfo-callout {
     background: linear-gradient(90deg, rgba(255, 92, 108, 0.14) 0%, rgba(20, 24, 39, 0.88) 55%, rgba(168, 85, 247, 0.12) 100%);
     border: 1px solid rgba(255, 92, 108, 0.45);
@@ -153,7 +151,6 @@ section[data-testid="stSidebar"] {
     line-height: 1.45;
 }
 
-/* Section Card Header */
 .section-title {
     font-size: 0.98rem;
     font-weight: 700;
@@ -162,7 +159,6 @@ section[data-testid="stSidebar"] {
     letter-spacing: -0.01em;
 }
 
-/* Plotly container polish */
 div[data-testid="stPlotlyChart"] {
     background: rgba(20, 24, 39, 0.65);
     border: 1px solid rgba(51, 65, 85, 0.7);
@@ -175,23 +171,21 @@ div[data-testid="stPlotlyChart"] {
 )
 
 # ---------------------------------------------------------------------------
-# Cached Data Loading
+# Memory-Safe Cached Data Loading (<150 MB RAM)
 # ---------------------------------------------------------------------------
-@st.cache_data(show_spinner="Loading Zippto Night Owl datasets...")
+@st.cache_data(max_entries=1, ttl=None, show_spinner="Loading Zippto Night Owl analytics...")
 def get_data() -> dict[str, pd.DataFrame]:
-    return load_all_data()
+    return load_agg_data()
 
 
 data = get_data()
-orders_all = data["orders"]
+cube_all = data["cube"]
 stores_all = data["stores"]
-exp_all = data["experiment"]
-store_nights_all = data["store_nights"]
+exp_users_all = data["exp_users"]
+sn_all = data["store_nights"]
+nc_all = data["night_customers"]
 dq_audit_df = data["dq_audit"]
 
-# ---------------------------------------------------------------------------
-# Helper UI & Chart Functions
-# ---------------------------------------------------------------------------
 COLORS = {
     "cyan": "#22D3EE",
     "purple": "#A855F7",
@@ -240,8 +234,8 @@ def apply_plotly_theme(fig: go.Figure, title: str = "", height: int = 340) -> go
 # Sidebar: Navigation & Global Filters
 # ---------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("### ðŸ¦‰ Zippto Night Owl")
-    st.caption("00:00â€“04:00 IST Expansion Analytics")
+    st.markdown("### 🦉 Zippto Night Owl")
+    st.caption("00:00–04:00 IST Expansion Analytics")
 
     page = st.radio(
         "Navigation",
@@ -260,12 +254,12 @@ with st.sidebar:
 
     city_opts = sorted(stores_all["city"].dropna().unique().tolist())
     dn_opts = ["Day", "Night"]
-    hb_opts = [b for b in HOUR_BAND_ORDER if b in orders_all["hour_band"].unique()]
-    week_opts = sorted(orders_all["week_start"].dropna().unique().tolist())
+    hb_opts = [b for b in HOUR_BAND_ORDER if b in cube_all["hour_band"].cat.categories]
+    week_opts = sorted(cube_all["week_start"].dropna().unique().tolist())
     week_labels = {w: pd.Timestamp(w).strftime("%d %b %Y") for w in week_opts}
-    exp_opts = sorted(exp_all["experiment_group"].dropna().unique().tolist())
+    exp_opts = sorted(exp_users_all["experiment_group"].dropna().unique().tolist())
 
-    if st.button("â†º Reset Filters", width="stretch"):
+    if st.button("↺ Reset Filters", width="stretch"):
         for k in ["f_city", "f_dn", "f_hb", "f_week", "f_exp"]:
             if k in st.session_state:
                 st.session_state[k] = []
@@ -286,13 +280,14 @@ with st.sidebar:
     )
 
     st.divider()
-    st.caption("Launch Date: **28 Sep 2026** | Currency: **â‚¹ (INR)**")
+    st.caption("Launch Date: **28 Sep 2026** | Currency: **₹ (INR)**")
 
-# Apply filters globally
-orders_f, sn_f, exp_f, orders_no_exp_f = apply_filters(
-    orders_all,
-    store_nights_all,
-    exp_all,
+# Apply filters globally on lightweight aggregates
+cube_f, sn_f, exp_users_f, nc_f, cube_no_exp_f = apply_agg_filters(
+    cube_all,
+    sn_all,
+    exp_users_all,
+    nc_all,
     sel_cities,
     sel_dn,
     sel_hb,
@@ -300,20 +295,15 @@ orders_f, sn_f, exp_f, orders_no_exp_f = apply_filters(
     sel_exp,
 )
 
-# Header
-active_filter_count = sum(
-    bool(x) for x in [sel_cities, sel_dn, sel_hb, sel_weeks, sel_exp]
-)
-filter_badge = (
-    f"{active_filter_count} Active Filter(s)" if active_filter_count else "Full Baseline View"
-)
+active_filter_count = sum(bool(x) for x in [sel_cities, sel_dn, sel_hb, sel_weeks, sel_exp])
+filter_badge = f"{active_filter_count} Active Filter(s)" if active_filter_count else "Full Baseline View"
 
 st.markdown(
     f"""
 <div class="hero-header">
   <div>
-    <div class="hero-title">Zippto Night Owl â€” {page}</div>
-    <div class="hero-subtitle">Quick-Commerce Late-Night (00:00â€“04:00 IST) Expansion &amp; Experiment Readout</div>
+    <div class="hero-title">Zippto Night Owl — {page}</div>
+    <div class="hero-subtitle">Quick-Commerce Late-Night (00:00–04:00 IST) Expansion &amp; Experiment Readout</div>
   </div>
   <div class="hero-badge">{filter_badge}</div>
 </div>
@@ -321,13 +311,13 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-if orders_f.empty:
+if cube_f.empty or int(cube_f["delivered_orders"].sum()) == 0:
     st.warning("No delivered orders match the selected filter combination. Click **Reset Filters** in the sidebar.")
     st.stop()
 
 # Common Since-Launch slices
-sl_f = orders_f[orders_f["period"] == "Since Launch"]
-sl_no_exp_f = orders_no_exp_f[orders_no_exp_f["period"] == "Since Launch"]
+sl_f = cube_f[cube_f["period"] == "Since Launch"]
+sl_no_exp_f = cube_no_exp_f[cube_no_exp_f["period"] == "Since Launch"]
 sl_night = sl_f[sl_f["day_night"] == "Night"]
 sl_night_no_exp = sl_no_exp_f[sl_no_exp_f["day_night"] == "Night"]
 sl_day = sl_f[sl_f["day_night"] == "Day"]
@@ -336,46 +326,47 @@ sl_day = sl_f[sl_f["day_night"] == "Day"]
 # PAGE 1: EXECUTIVE OVERVIEW
 # ===========================================================================
 if page == "Executive Overview":
-    m_all = compute_cm_metrics(orders_f, sn_f, orders_no_exp_f)
-    m_night = compute_cm_metrics(sl_night, sn_f, sl_night_no_exp)
-    m_day = compute_cm_metrics(sl_day, sn_f.iloc[0:0], None)
+    m_all = compute_agg_cm_metrics(cube_f, sn_f, cube_no_exp_f)
+    m_night = compute_agg_cm_metrics(sl_night, sn_f, sl_night_no_exp)
+    m_day = compute_agg_cm_metrics(sl_day, sn_f.iloc[0:0], None)
 
-    night_share = (len(sl_night) / len(sl_f)) if len(sl_f) > 0 else 0.0
-    if not sl_night.empty:
-        cust_counts = sl_night.groupby("customer_id").size()
-        night_repeat = float((cust_counts >= 2).sum() / len(cust_counts))
+    sl_orders_n = int(sl_f["delivered_orders"].sum())
+    sl_night_orders_n = int(sl_night["delivered_orders"].sum())
+    night_share = (sl_night_orders_n / sl_orders_n) if sl_orders_n > 0 else 0.0
+
+    if not nc_f.empty:
+        cust_counts = nc_f.groupby("customer_id", observed=True)["night_orders"].sum()
+        night_repeat = float((cust_counts >= 2).sum() / len(cust_counts)) if len(cust_counts) > 0 else 0.0
     else:
         night_repeat = 0.0
 
-    # 7 KPI Cards
     cols = st.columns(7)
     kpis = [
         ("Delivered Orders", format_count(m_all["delivered_orders"], compact=True), f"{m_all['delivered_orders']:,} total", "cyan"),
-        ("Net GMV (â‚¹)", format_inr(m_all["net_gmv"], compact=True), f"AOV {format_inr(m_all['aov'])}", ""),
+        ("Net GMV (₹)", format_inr(m_all["net_gmv"], compact=True), f"AOV {format_inr(m_all['aov'])}", ""),
         ("Night Share", f"{night_share:.2%}", "Since launch", "cyan"),
         (
             "Night CM / Order",
             format_inr(m_night["cm_per_order"]),
-            f"{len(sl_night):,} night orders",
+            f"{sl_night_orders_n:,} night orders",
             "neg" if m_night["cm_per_order"] < 0 else "pos",
         ),
         (
             "Day CM / Order",
             format_inr(m_day["cm_per_order"]),
-            f"{len(sl_day):,} day orders",
+            f"{int(sl_day['delivered_orders'].sum()):,} day orders",
             "pos" if m_day["cm_per_order"] >= 0 else "neg",
         ),
-        ("On Time %", f"{m_all['on_time_pct']:.2%}", "â‰¤ promised mins", ""),
+        ("On Time %", f"{m_all['on_time_pct']:.2%}", "≤ promised mins", ""),
         ("Night Repeat %", f"{night_repeat:.2%}", "2+ night orders", "pos"),
     ]
     for col, (lbl, val, sub, tone) in zip(cols, kpis):
         col.markdown(render_kpi(lbl, val, sub, tone), unsafe_allow_html=True)
 
-    # CFO Callout Box
     st.markdown(
         f"""
 <div class="cfo-callout">
-  <div class="cfo-callout-title">Executive Verdict â€” CFO Decision: MODIFY</div>
+  <div class="cfo-callout-title">Executive Verdict — CFO Decision: MODIFY</div>
   <div class="cfo-callout-body">
     End free night delivery and fix <b>Hyderabad</b> and <b>Gurugram</b> before any expansion.
     In the current selection, Night CM/order is <b>{format_inr(m_night['cm_per_order'])}</b> since launch
@@ -386,28 +377,26 @@ if page == "Executive Overview":
         unsafe_allow_html=True,
     )
 
-    # Row 1: City Bar Charts + City Ranking Table
     c1, c2, c3 = st.columns([1.15, 1.15, 1.0])
 
     city_sl_gmv = (
-        sl_f.groupby("city", as_index=False)["net_gmv"]
+        sl_f.groupby("city", observed=True, as_index=False)["net_gmv"]
         .sum()
         .sort_values("net_gmv", ascending=True)
     )
 
-    # Night CM per order by city
     city_night_rows = []
-    for city_name in sorted(orders_f["city"].dropna().unique()):
+    for city_name in sorted(cube_f["city"].dropna().unique()):
         c_ord = sl_night[sl_night["city"] == city_name]
         c_ord_no_exp = sl_night_no_exp[sl_night_no_exp["city"] == city_name]
         c_sn = sn_f[sn_f["city"] == city_name]
-        cm_m = compute_cm_metrics(c_ord, c_sn, c_ord_no_exp)
+        cm_m = compute_agg_cm_metrics(c_ord, c_sn, c_ord_no_exp)
         gmv_sl = float(sl_f.loc[sl_f["city"] == city_name, "net_gmv"].sum())
         city_night_rows.append(
             {
                 "City": city_name,
                 "Net GMV Since Launch": gmv_sl,
-                "Night Orders": len(c_ord),
+                "Night Orders": cm_m["delivered_orders"],
                 "CM per Order (Night)": cm_m["cm_per_order"],
             }
         )
@@ -423,7 +412,7 @@ if page == "Executive Overview":
             color_discrete_sequence=[COLORS["cyan"]],
         )
         fig_gmv.update_traces(textposition="outside", cliponaxis=False)
-        fig_gmv.update_layout(xaxis_title="Net GMV (â‚¹)", yaxis_title="")
+        fig_gmv.update_layout(xaxis_title="Net GMV (₹)", yaxis_title="")
         st.plotly_chart(
             apply_plotly_theme(fig_gmv, "Net GMV by city since launch", height=330),
             width="stretch",
@@ -448,7 +437,7 @@ if page == "Executive Overview":
             )
         )
         fig_cm.add_vline(x=0, line_dash="dash", line_color="#64748B")
-        fig_cm.update_layout(xaxis_title="Night CM / Order (â‚¹)", yaxis_title="")
+        fig_cm.update_layout(xaxis_title="Night CM / Order (₹)", yaxis_title="")
         st.plotly_chart(
             apply_plotly_theme(fig_cm, "Night CM per order (red = negative / worst)", height=330),
             width="stretch",
@@ -474,19 +463,17 @@ if page == "Executive Overview":
             hide_index=True,
             height=290,
             column_config={
-                "Net GMV Since Launch": st.column_config.NumberColumn(format="â‚¹%,.0f"),
-                "CM per Order (Night)": st.column_config.NumberColumn(format="â‚¹%.2f"),
+                "Net GMV Since Launch": st.column_config.NumberColumn(format="₹%,.0f"),
+                "CM per Order (Night)": st.column_config.NumberColumn(format="₹%.2f"),
             },
         )
 
-    # Row 2: Weekly Orders & Weekly CM per Order
     w1, w2 = st.columns(2)
-
     weekly_rows = []
-    for wk, grp in orders_f.groupby("week_start"):
+    for wk, grp in cube_f.groupby("week_start", observed=True):
         wk_sn = sn_f[sn_f["week_start"] == wk]
-        wk_no_exp = orders_no_exp_f[orders_no_exp_f["week_start"] == wk]
-        m_w = compute_cm_metrics(grp, wk_sn, wk_no_exp)
+        wk_no_exp = cube_no_exp_f[cube_no_exp_f["week_start"] == wk]
+        m_w = compute_agg_cm_metrics(grp, wk_sn, wk_no_exp)
         weekly_rows.append(
             {
                 "week_start": wk,
@@ -536,7 +523,7 @@ if page == "Executive Overview":
             annotation_position="top right",
             annotation_font_color=COLORS["amber"],
         )
-        fig_wcm.update_layout(xaxis_title="Week", yaxis_title="CM / Order (â‚¹)")
+        fig_wcm.update_layout(xaxis_title="Week", yaxis_title="CM / Order (₹)")
         st.plotly_chart(
             apply_plotly_theme(fig_wcm, "Weekly CM per order", height=340),
             width="stretch",
@@ -548,24 +535,18 @@ if page == "Executive Overview":
 elif page == "Unit Economics":
     ue_mode = st.radio(
         "Waterfall Scope (Since Launch)",
-        ["Night (00:00â€“04:00)", "Day (04:00â€“24:00)", "All Filtered"],
+        ["Night (00:00–04:00)", "Day (04:00–24:00)", "All Filtered"],
         horizontal=True,
     )
 
     if ue_mode.startswith("Night"):
-        wf_ord = sl_night
-        wf_no_exp = sl_night_no_exp
-        wf_sn = sn_f
+        wf_ord, wf_no_exp, wf_sn = sl_night, sl_night_no_exp, sn_f
     elif ue_mode.startswith("Day"):
-        wf_ord = sl_day
-        wf_no_exp = None
-        wf_sn = sn_f.iloc[0:0]
+        wf_ord, wf_no_exp, wf_sn = sl_day, None, sn_f.iloc[0:0]
     else:
-        wf_ord = sl_f
-        wf_no_exp = sl_no_exp_f
-        wf_sn = sn_f
+        wf_ord, wf_no_exp, wf_sn = sl_f, sl_no_exp_f, sn_f
 
-    n_wf = len(wf_ord)
+    n_wf = int(wf_ord["delivered_orders"].sum()) if not wf_ord.empty else 0
     if n_wf == 0:
         st.info("No orders in the selected scope for Unit Economics.")
     else:
@@ -575,22 +556,20 @@ elif page == "Unit Economics":
         del_fee_v = float(wf_ord["delivery_fee"].sum()) / n_wf
         rider_v = -float(wf_ord["rider_cost"].sum()) / n_wf
         pkg_v = -float(wf_ord["packaging_cost"].sum()) / n_wf
-        ns_total = float(compute_night_store_cost(wf_ord, wf_sn, wf_no_exp))
+        ns_total = compute_agg_night_store_cost(wf_ord, wf_sn, wf_no_exp)
         ns_v = -ns_total / n_wf
         cm_v = aov_v + disc_v + goods_v + del_fee_v + rider_v + pkg_v + ns_v
 
-        # Summary KPI row
         uc1, uc2, uc3, uc4, uc5 = st.columns(5)
         uc1.markdown(render_kpi("AOV", format_inr(aov_v), f"{n_wf:,} orders"), unsafe_allow_html=True)
         uc2.markdown(render_kpi("Net Revenue / Order", format_inr(aov_v + disc_v + goods_v + del_fee_v), "22% margin + del fee", "cyan"), unsafe_allow_html=True)
         uc3.markdown(render_kpi("Rider Cost / Order", format_inr(abs(rider_v)), "Hourly rate card"), unsafe_allow_html=True)
-        uc4.markdown(render_kpi("Night Store / Order", format_inr(abs(ns_v)), "â‚¹2,300/store/night"), unsafe_allow_html=True)
+        uc4.markdown(render_kpi("Night Store / Order", format_inr(abs(ns_v)), "₹2,300/store/night"), unsafe_allow_html=True)
         uc5.markdown(
             render_kpi("Contribution Margin", format_inr(cm_v), "Per order", "pos" if cm_v >= 0 else "neg"),
             unsafe_allow_html=True,
         )
 
-        # Waterfall Chart
         steps = ["GMV", "Discounts", "Goods cost", "Delivery fee", "Rider cost", "Packaging", "Night store", "CM / Order"]
         vals = [aov_v, disc_v, goods_v, del_fee_v, rider_v, pkg_v, ns_v, cm_v]
         measures = ["relative", "relative", "relative", "relative", "relative", "relative", "relative", "total"]
@@ -610,23 +589,22 @@ elif page == "Unit Economics":
                 totals={"marker": {"color": COLORS["cyan"] if cm_v >= 0 else COLORS["red"]}},
             )
         )
-        fig_wf.update_layout(yaxis_title="â‚¹ per Order")
+        fig_wf.update_layout(yaxis_title="₹ per Order")
         st.plotly_chart(
-            apply_plotly_theme(fig_wf, f"Per-order waterfall since launch â€” {ue_mode}", height=400),
+            apply_plotly_theme(fig_wf, f"Per-order waterfall since launch — {ue_mode}", height=400),
             width="stretch",
         )
 
-    # City x Hour Band Matrix
-    st.markdown('<div class="section-title">CM per Order: City Ã— Hour Band</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">CM per Order: City × Hour Band</div>', unsafe_allow_html=True)
     pivot_rows = []
-    for city_name in sorted(orders_f["city"].dropna().unique()):
+    for city_name in sorted(cube_f["city"].dropna().unique()):
         for hb in HOUR_BAND_ORDER:
-            sub = orders_f[(orders_f["city"] == city_name) & (orders_f["hour_band"] == hb)]
-            if sub.empty:
+            sub = cube_f[(cube_f["city"] == city_name) & (cube_f["hour_band"] == hb)]
+            if sub.empty or int(sub["delivered_orders"].sum()) == 0:
                 continue
-            sub_no_exp = orders_no_exp_f[(orders_no_exp_f["city"] == city_name) & (orders_no_exp_f["hour_band"] == hb)]
+            sub_no_exp = cube_no_exp_f[(cube_no_exp_f["city"] == city_name) & (cube_no_exp_f["hour_band"] == hb)]
             c_sn = sn_f[sn_f["city"] == city_name]
-            m = compute_cm_metrics(sub, c_sn, sub_no_exp)
+            m = compute_agg_cm_metrics(sub, c_sn, sub_no_exp)
             pivot_rows.append({"City": city_name, "Hour Band": hb, "CM per Order": m["cm_per_order"]})
 
     if pivot_rows:
@@ -641,7 +619,7 @@ elif page == "Unit Economics":
         )
         fig_hm.update_layout(xaxis_title="Hour Band (IST)", yaxis_title="")
         st.plotly_chart(
-            apply_plotly_theme(fig_hm, "CM per Order Heatmap (â‚¹): City Ã— Hour Band", height=320),
+            apply_plotly_theme(fig_hm, "CM per Order Heatmap (₹): City × Hour Band", height=320),
             width="stretch",
         )
 
@@ -649,13 +627,12 @@ elif page == "Unit Economics":
 # PAGE 3: EXPERIMENT READOUT
 # ===========================================================================
 elif page == "Experiment Readout":
-    # Compute Free vs Control metrics
     def _exp_stats(grp_name: str) -> dict[str, float]:
-        assigned = exp_f.loc[exp_f["experiment_group"] == grp_name, "customer_id"].nunique()
+        assigned = int(exp_users_f.loc[exp_users_f["experiment_group"] == grp_name, "assigned_users"].sum())
         sub = sl_night[sl_night["experiment_group"] == grp_name]
-        m = compute_cm_metrics(sub, sn_f, sl_night_no_exp)
-        converters = sub["customer_id"].nunique()
-        n_ord = len(sub)
+        m = compute_agg_cm_metrics(sub, sn_f, sl_night_no_exp)
+        converters = int(nc_f.loc[nc_f["experiment_group"] == grp_name, "customer_id"].nunique())
+        n_ord = m["delivered_orders"]
         return {
             "group": grp_name,
             "assigned_users": assigned,
@@ -681,11 +658,11 @@ elif page == "Experiment Readout":
     ec[1].markdown(render_kpi("Orders / User: Control", f"{ctrl_s['orders_per_user']:.4f}", f"{ctrl_s['assigned_users']:,} users"), unsafe_allow_html=True)
     ec[2].markdown(render_kpi("Lift %", f"{lift:.2%}", "Free vs Control", "pos" if lift > 0 else "neg"), unsafe_allow_html=True)
     ec[3].markdown(
-        render_kpi("CM / Order: Free (â‚¹)", format_inr(free_s["cm_per_order_night"]), "Night since launch", "neg" if free_s["cm_per_order_night"] < 0 else "pos"),
+        render_kpi("CM / Order: Free (₹)", format_inr(free_s["cm_per_order_night"]), "Night since launch", "neg" if free_s["cm_per_order_night"] < 0 else "pos"),
         unsafe_allow_html=True,
     )
     ec[4].markdown(
-        render_kpi("CM / Order: Control (â‚¹)", format_inr(ctrl_s["cm_per_order_night"]), "Night since launch", "neg" if ctrl_s["cm_per_order_night"] < 0 else "pos"),
+        render_kpi("CM / Order: Control (₹)", format_inr(ctrl_s["cm_per_order_night"]), "Night since launch", "neg" if ctrl_s["cm_per_order_night"] < 0 else "pos"),
         unsafe_allow_html=True,
     )
 
@@ -712,21 +689,20 @@ elif page == "Experiment Readout":
             "Conversion %": st.column_config.NumberColumn(format="%.2f%%"),
             "Frequency": st.column_config.NumberColumn(format="%.2f"),
             "Night Orders / User": st.column_config.NumberColumn(format="%.4f"),
-            "AOV (Night)": st.column_config.NumberColumn(format="â‚¹%.2f"),
-            "CM / Order (Night)": st.column_config.NumberColumn(format="â‚¹%.2f"),
-            "Night CM / User": st.column_config.NumberColumn(format="â‚¹%.2f"),
+            "AOV (Night)": st.column_config.NumberColumn(format="₹%.2f"),
+            "CM / Order (Night)": st.column_config.NumberColumn(format="₹%.2f"),
+            "Night CM / User": st.column_config.NumberColumn(format="₹%.2f"),
         },
     )
 
-    # Weekly Lift & Randomisation Balance
     el1, el2 = st.columns(2)
     with el1:
-        free_u = exp_f.loc[exp_f["experiment_group"] == "free_delivery", "customer_id"].nunique()
-        ctrl_u = exp_f.loc[exp_f["experiment_group"] == "control", "customer_id"].nunique()
+        free_u = free_s["assigned_users"]
+        ctrl_u = ctrl_s["assigned_users"]
         w_lift_rows = []
-        for wk, grp in sl_night.groupby("week_start"):
-            f_ord = int((grp["experiment_group"] == "free_delivery").sum())
-            c_ord = int((grp["experiment_group"] == "control").sum())
+        for wk, grp in sl_night.groupby("week_start", observed=True):
+            f_ord = int(grp.loc[grp["experiment_group"] == "free_delivery", "delivered_orders"].sum())
+            c_ord = int(grp.loc[grp["experiment_group"] == "control", "delivered_orders"].sum())
             f_opu = f_ord / free_u if free_u > 0 else 0
             c_opu = c_ord / ctrl_u if ctrl_u > 0 else 0
             w_lift = (f_opu / c_opu - 1.0) if c_opu > 0 else 0.0
@@ -745,9 +721,9 @@ elif page == "Experiment Readout":
 
     with el2:
         bal_df = (
-            exp_f.groupby(["city", "experiment_group"], as_index=False)["customer_id"]
-            .nunique()
-            .rename(columns={"customer_id": "Assigned Users"})
+            exp_users_f.groupby(["city", "experiment_group"], observed=True, as_index=False)["assigned_users"]
+            .sum()
+            .rename(columns={"assigned_users": "Assigned Users"})
         )
         fig_bal = px.bar(
             bal_df,
@@ -767,17 +743,23 @@ elif page == "Experiment Readout":
 # PAGE 4: 12 QUESTIONS & AUDIT
 # ===========================================================================
 elif page == "12 Questions & Audit":
-    m_all = compute_cm_metrics(orders_f, sn_f, orders_no_exp_f)
-    m_night = compute_cm_metrics(sl_night, sn_f, sl_night_no_exp)
-    m_day = compute_cm_metrics(sl_day, sn_f.iloc[0:0], None)
+    m_all = compute_agg_cm_metrics(cube_f, sn_f, cube_no_exp_f)
+    m_night = compute_agg_cm_metrics(sl_night, sn_f, sl_night_no_exp)
+    m_day = compute_agg_cm_metrics(sl_day, sn_f.iloc[0:0], None)
 
-    night_share = (len(sl_night) / len(sl_f)) if len(sl_f) > 0 else 0.0
-    cust_counts = sl_night.groupby("customer_id").size() if not sl_night.empty else pd.Series(dtype=int)
-    night_repeat = float((cust_counts >= 2).sum() / len(cust_counts)) if len(cust_counts) > 0 else 0.0
+    sl_orders_n = int(sl_f["delivered_orders"].sum())
+    sl_night_orders_n = int(sl_night["delivered_orders"].sum())
+    night_share = (sl_night_orders_n / sl_orders_n) if sl_orders_n > 0 else 0.0
+
+    if not nc_f.empty:
+        cust_counts = nc_f.groupby("customer_id", observed=True)["night_orders"].sum()
+        night_repeat = float((cust_counts >= 2).sum() / len(cust_counts)) if len(cust_counts) > 0 else 0.0
+    else:
+        night_repeat = 0.0
 
     city_gmv_str = " > ".join(
         f"{r['city']} {r['net_gmv']:,.0f}"
-        for _, r in sl_f.groupby("city", as_index=False)["net_gmv"]
+        for _, r in sl_f.groupby("city", observed=True, as_index=False)["net_gmv"]
         .sum()
         .sort_values("net_gmv", ascending=False)
         .iterrows()
@@ -787,7 +769,7 @@ elif page == "12 Questions & Audit":
     if not sl_night.empty:
         c_cms = []
         for cn in sl_night["city"].dropna().unique():
-            cm_v = compute_cm_metrics(
+            cm_v = compute_agg_cm_metrics(
                 sl_night[sl_night["city"] == cn],
                 sn_f[sn_f["city"] == cn],
                 sl_night_no_exp[sl_night_no_exp["city"] == cn],
@@ -796,10 +778,10 @@ elif page == "12 Questions & Audit":
         worst_c = min(c_cms, key=lambda x: x[1])
         worst_city_str = f"{worst_c[0]} ({format_inr(worst_c[1])})"
 
-    free_u = exp_f.loc[exp_f["experiment_group"] == "free_delivery", "customer_id"].nunique()
-    ctrl_u = exp_f.loc[exp_f["experiment_group"] == "control", "customer_id"].nunique()
-    f_opu = int((sl_night["experiment_group"] == "free_delivery").sum()) / free_u if free_u > 0 else 0
-    c_opu = int((sl_night["experiment_group"] == "control").sum()) / ctrl_u if ctrl_u > 0 else 0
+    free_u = int(exp_users_f.loc[exp_users_f["experiment_group"] == "free_delivery", "assigned_users"].sum())
+    ctrl_u = int(exp_users_f.loc[exp_users_f["experiment_group"] == "control", "assigned_users"].sum())
+    f_opu = int(sl_night.loc[sl_night["experiment_group"] == "free_delivery", "delivered_orders"].sum()) / free_u if free_u > 0 else 0
+    c_opu = int(sl_night.loc[sl_night["experiment_group"] == "control", "delivered_orders"].sum()) / ctrl_u if ctrl_u > 0 else 0
     lift_v = (f_opu / c_opu - 1.0) if c_opu > 0 else 0.0
 
     dup_removed = int(dq_audit_df.loc[dq_audit_df["step"] == 4, "rows"].iloc[0])
@@ -847,17 +829,17 @@ elif page == "Store Detail":
     store_rows = []
     for _, st_row in stores_all.iterrows():
         sid = st_row["store_id"]
-        s_ord = orders_f[orders_f["store_id"] == sid]
-        if s_ord.empty:
+        s_ord = cube_f[cube_f["store_id"] == sid]
+        if s_ord.empty or int(s_ord["delivered_orders"].sum()) == 0:
             continue
         s_sl_n = sl_night[sl_night["store_id"] == sid]
         s_sl_n_no_exp = sl_night_no_exp[sl_night_no_exp["store_id"] == sid]
         s_sl_d = sl_day[sl_day["store_id"] == sid]
         s_sn = sn_f[sn_f["store_id"] == sid]
 
-        m_s = compute_cm_metrics(s_ord, s_sn, orders_no_exp_f[orders_no_exp_f["store_id"] == sid])
-        m_sn = compute_cm_metrics(s_sl_n, s_sn, s_sl_n_no_exp)
-        m_sd = compute_cm_metrics(s_sl_d, s_sn.iloc[0:0], None)
+        m_s = compute_agg_cm_metrics(s_ord, s_sn, cube_no_exp_f[cube_no_exp_f["store_id"] == sid])
+        m_sn = compute_agg_cm_metrics(s_sl_n, s_sn, s_sl_n_no_exp)
+        m_sd = compute_agg_cm_metrics(s_sl_d, s_sn.iloc[0:0], None)
 
         store_rows.append(
             {
@@ -866,8 +848,8 @@ elif page == "Store Detail":
                 "Night Enabled": bool(st_row["night_enabled"]),
                 "Delivered Orders": m_s["delivered_orders"],
                 "Net GMV": m_s["net_gmv"],
-                "CM per Order (Night)": m_sn["cm_per_order"] if not s_sl_n.empty else np.nan,
-                "CM per Order (Day)": m_sd["cm_per_order"] if not s_sl_d.empty else np.nan,
+                "CM per Order (Night)": m_sn["cm_per_order"] if m_sn["delivered_orders"] > 0 else np.nan,
+                "CM per Order (Day)": m_sd["cm_per_order"] if m_sd["delivered_orders"] > 0 else np.nan,
                 "On-Time %": m_s["on_time_pct"],
             }
         )
@@ -888,22 +870,22 @@ elif page == "Store Detail":
         height=380,
         column_config={
             "Delivered Orders": st.column_config.NumberColumn(format="%d"),
-            "Net GMV": st.column_config.NumberColumn(format="â‚¹%,.0f"),
-            "CM per Order (Night)": st.column_config.NumberColumn(format="â‚¹%.2f"),
-            "CM per Order (Day)": st.column_config.NumberColumn(format="â‚¹%.2f"),
+            "Net GMV": st.column_config.NumberColumn(format="₹%,.0f"),
+            "CM per Order (Night)": st.column_config.NumberColumn(format="₹%.2f"),
+            "CM per Order (Day)": st.column_config.NumberColumn(format="₹%.2f"),
             "On-Time %": st.column_config.ProgressColumn(format="%.1f%%", min_value=0.0, max_value=1.0),
         },
     )
 
     if not store_df.empty:
         sel_store = st.selectbox("Inspect Store Weekly Trend", options=store_df["Store ID"].tolist())
-        st_ord = orders_f[orders_f["store_id"] == sel_store]
+        st_ord = cube_f[cube_f["store_id"] == sel_store]
         st_sn = sn_f[sn_f["store_id"] == sel_store]
-        st_no_exp = orders_no_exp_f[orders_no_exp_f["store_id"] == sel_store]
+        st_no_exp = cube_no_exp_f[cube_no_exp_f["store_id"] == sel_store]
 
         w_st_rows = []
-        for wk, grp in st_ord.groupby("week_start"):
-            m_w = compute_cm_metrics(grp, st_sn[st_sn["week_start"] == wk], st_no_exp[st_no_exp["week_start"] == wk])
+        for wk, grp in st_ord.groupby("week_start", observed=True):
+            m_w = compute_agg_cm_metrics(grp, st_sn[st_sn["week_start"] == wk], st_no_exp[st_no_exp["week_start"] == wk])
             w_st_rows.append(
                 {
                     "week_start": wk,
@@ -916,8 +898,10 @@ elif page == "Store Detail":
         sc1, sc2 = st.columns(2)
         with sc1:
             fig_so = px.bar(w_st_df, x="week_start", y="Delivered Orders", color_discrete_sequence=[COLORS["cyan"]])
-            st.plotly_chart(apply_plotly_theme(fig_so, f"{sel_store} â€” Weekly Orders", height=300), width="stretch")
+            st.plotly_chart(apply_plotly_theme(fig_so, f"{sel_store} — Weekly Orders", height=300), width="stretch")
         with sc2:
             fig_scm = px.line(w_st_df, x="week_start", y="CM per Order", markers=True, color_discrete_sequence=[COLORS["purple"]])
             fig_scm.add_hline(y=0, line_dash="dash", line_color="#64748B")
-            st.plotly_chart(apply_plotly_theme(fig_scm, f"{sel_store} â€” Weekly CM / Order", height=300), width="stretch")
+            st.plotly_chart(apply_plotly_theme(fig_scm, f"{sel_store} — Weekly CM / Order", height=300), width="stretch")
+
+gc.collect()

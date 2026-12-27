@@ -1,0 +1,42 @@
+[
+  {
+    "step":1,
+    "check":"Raw order rows",
+    "rows":340249
+  },
+  {
+    "step":2,
+    "check":"UTC rows converted to IST",
+    "rows":102224
+  },
+  {
+    "step":3,
+    "check":"City spellings fixed (raw rows)",
+    "rows":102359
+  },
+  {
+    "step":4,
+    "check":"Duplicate rows removed",
+    "rows":3702
+  },
+  {
+    "step":5,
+    "check":"Test rows dropped",
+    "rows":900
+  },
+  {
+    "step":6,
+    "check":"Refund rows netted",
+    "rows":10005
+  },
+  {
+    "step":7,
+    "check":"Cancelled rows excluded",
+    "rows":8661
+  },
+  {
+    "step":8,
+    "check":"Clean delivered orders",
+    "rows":316981
+  }
+]

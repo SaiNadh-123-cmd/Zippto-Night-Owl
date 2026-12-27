@@ -339,3 +339,185 @@ def compute_cm_metrics(
         "contribution_margin": cm,
         "cm_per_order": cm / n,
     }
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Pre-Aggregated Loader & Metrics (for <150 MB Cloud RAM)
+# ---------------------------------------------------------------------------
+AGG_DIR = BASE_DIR / "data_agg"
+
+
+def load_agg_data() -> dict[str, pd.DataFrame]:
+    """Load pre-aggregated Parquet/JSON files with downcasted dtypes."""
+    cube = pd.read_parquet(AGG_DIR / "agg_kpi_cube.parquet")
+    for c in ["store_id", "city", "period", "day_night", "hour_band", "experiment_group"]:
+        cube[c] = cube[c].astype("category")
+    cube["delivered_orders"] = cube["delivered_orders"].astype("int32")
+    cube["on_time_sum"] = cube["on_time_sum"].astype("int32")
+    for c in [
+        "gmv",
+        "discount",
+        "delivery_fee",
+        "refund_amount",
+        "net_gmv",
+        "net_revenue",
+        "goods_cost",
+        "rider_cost",
+        "packaging_cost",
+    ]:
+        cube[c] = cube[c].astype("float32")
+
+    sn = pd.read_parquet(AGG_DIR / "agg_store_nights.parquet")
+    sn["store_id"] = sn["store_id"].astype("category")
+    sn["city"] = sn["city"].astype("category")
+    sn["night_cost"] = sn["night_cost"].astype("float32")
+
+    exp_users = pd.read_parquet(AGG_DIR / "agg_exp_users.parquet")
+    exp_users["city"] = exp_users["city"].astype("category")
+    exp_users["experiment_group"] = exp_users["experiment_group"].astype("category")
+    exp_users["assigned_users"] = exp_users["assigned_users"].astype("int32")
+
+    nc = pd.read_parquet(AGG_DIR / "agg_night_customers.parquet")
+    for c in ["city", "hour_band", "experiment_group"]:
+        nc[c] = nc[c].astype("category")
+    nc["night_orders"] = nc["night_orders"].astype("int16")
+
+    stores = pd.read_parquet(AGG_DIR / "agg_stores.parquet")
+    stores["store_id"] = stores["store_id"].astype("category")
+    stores["city"] = stores["city"].astype("category")
+
+    dq_audit = pd.read_json(AGG_DIR / "agg_audit.json")
+
+    return {
+        "cube": cube,
+        "store_nights": sn,
+        "exp_users": exp_users,
+        "night_customers": nc,
+        "stores": stores,
+        "dq_audit": dq_audit,
+    }
+
+
+def apply_agg_filters(
+    cube: pd.DataFrame,
+    sn: pd.DataFrame,
+    exp_users: pd.DataFrame,
+    nc: pd.DataFrame,
+    cities: Iterable[str],
+    day_nights: Iterable[str],
+    hour_bands: Iterable[str],
+    weeks: Iterable[pd.Timestamp],
+    exp_groups: Iterable[str],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Filter pre-aggregated tables consistently."""
+    m_c = pd.Series(True, index=cube.index)
+    m_sn = pd.Series(True, index=sn.index)
+    m_eu = pd.Series(True, index=exp_users.index)
+    m_nc = pd.Series(True, index=nc.index)
+
+    cities = list(cities)
+    day_nights = list(day_nights)
+    hour_bands = list(hour_bands)
+    weeks = list(weeks)
+    exp_groups = list(exp_groups)
+
+    if cities:
+        m_c &= cube["city"].isin(cities)
+        m_sn &= sn["city"].isin(cities)
+        m_eu &= exp_users["city"].isin(cities)
+        m_nc &= nc["city"].isin(cities)
+
+    if day_nights:
+        m_c &= cube["day_night"].isin(day_nights)
+        if "Night" not in day_nights:
+            m_nc &= False
+
+    if hour_bands:
+        m_c &= cube["hour_band"].isin(hour_bands)
+        m_nc &= nc["hour_band"].isin(hour_bands)
+
+    if weeks:
+        m_c &= cube["week_start"].isin(weeks)
+        m_sn &= sn["week_start"].isin(weeks)
+        m_nc &= nc["week_start"].isin(weeks)
+
+    cube_no_exp = cube.loc[m_c]
+
+    if exp_groups:
+        m_c &= cube["experiment_group"].isin(exp_groups)
+        m_eu &= exp_users["experiment_group"].isin(exp_groups)
+        m_nc &= nc["experiment_group"].isin(exp_groups)
+
+    return (
+        cube.loc[m_c],
+        sn.loc[m_sn],
+        exp_users.loc[m_eu],
+        nc.loc[m_nc],
+        cube_no_exp,
+    )
+
+
+def compute_agg_night_store_cost(
+    cube_sub: pd.DataFrame,
+    sn_sub: pd.DataFrame,
+    cube_no_exp_sub: pd.DataFrame | None = None,
+) -> float:
+    """Replicate DAX [Night Store Cost] on pre-aggregated cube."""
+    if cube_sub.empty or not (cube_sub["day_night"] == "Night").any():
+        return 0.0
+    base = float(sn_sub["night_cost"].sum())
+    if cube_no_exp_sub is not None and len(cube_no_exp_sub) != len(cube_sub):
+        n_sub = int(cube_sub.loc[cube_sub["day_night"] == "Night", "delivered_orders"].sum())
+        n_all = int(cube_no_exp_sub.loc[cube_no_exp_sub["day_night"] == "Night", "delivered_orders"].sum())
+        return base * (n_sub / n_all) if n_all > 0 else 0.0
+    return base
+
+
+def compute_agg_cm_metrics(
+    cube_sub: pd.DataFrame,
+    sn_sub: pd.DataFrame,
+    cube_no_exp_sub: pd.DataFrame | None = None,
+) -> dict[str, float]:
+    """Compute core KPIs from a filtered slice of agg_kpi_cube."""
+    n = int(cube_sub["delivered_orders"].sum()) if not cube_sub.empty else 0
+    if n == 0:
+        return {
+            "delivered_orders": 0,
+            "gmv": 0.0,
+            "refunds": 0.0,
+            "net_gmv": 0.0,
+            "aov": 0.0,
+            "on_time_pct": 0.0,
+            "refund_rate_pct": 0.0,
+            "net_revenue": 0.0,
+            "rider_cost": 0.0,
+            "packaging_cost": 0.0,
+            "night_store_cost": 0.0,
+            "contribution_margin": 0.0,
+            "cm_per_order": 0.0,
+        }
+
+    gmv = float(cube_sub["gmv"].sum())
+    refunds = float(cube_sub["refund_amount"].sum())
+    net_gmv = gmv - refunds
+    net_rev = float(cube_sub["net_revenue"].sum())
+    rider_cost = float(cube_sub["rider_cost"].sum())
+    pkg_cost = float(cube_sub["packaging_cost"].sum())
+    ns_cost = compute_agg_night_store_cost(cube_sub, sn_sub, cube_no_exp_sub)
+    cm = net_rev - rider_cost - pkg_cost - ns_cost
+
+    return {
+        "delivered_orders": n,
+        "gmv": gmv,
+        "refunds": refunds,
+        "net_gmv": net_gmv,
+        "aov": gmv / n,
+        "on_time_pct": float(cube_sub["on_time_sum"].sum()) / n,
+        "refund_rate_pct": (refunds / gmv) if gmv > 0 else 0.0,
+        "net_revenue": net_rev,
+        "rider_cost": rider_cost,
+        "packaging_cost": pkg_cost,
+        "night_store_cost": ns_cost,
+        "contribution_margin": cm,
+        "cm_per_order": cm / n,
+    }
